@@ -25,6 +25,7 @@ import {
   getExplorerAddressUrl,
   shortenAddress,
 } from '../utils/format';
+import { removeSavedClient, upsertSavedClient } from '../utils/persistence';
 import { PnlChart } from './PnlChart';
 
 interface ClientAnalyticsViewProps {
@@ -107,6 +108,10 @@ export const ClientAnalyticsView: React.FC<ClientAnalyticsViewProps> = ({
         }),
       });
       if (res.ok) {
+        const patched = (await res.json()) as { client?: ClientAnalytics['client'] };
+        if (patched.client) {
+          upsertSavedClient(patched.client);
+        }
         setEditingRev(false);
         await loadAnalytics();
         onUpdated();
@@ -121,6 +126,9 @@ export const ClientAnalyticsView: React.FC<ClientAnalyticsViewProps> = ({
     try {
       const res = await fetch(`/api/clients/${clientId}`, { method: 'DELETE' });
       if (res.ok) {
+        if (data?.client) {
+          removeSavedClient(data.client.normalized_address, data.client.chain);
+        }
         onDeleted();
       }
     } finally {

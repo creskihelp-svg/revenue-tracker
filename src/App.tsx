@@ -11,6 +11,16 @@ import { RevenueAnalyticsView } from './components/RevenueAnalyticsView';
 import { SettingsView } from './components/SettingsView';
 import type { DashboardResponse, SettingsConfig } from './types/tracker';
 import { formatRelativeTime } from './utils/format';
+import {
+  clientKey,
+  getSavedClients,
+  getSavedSettings,
+  pruneDeletedClients,
+  saveClientsSnapshot,
+  saveSettingsSnapshot,
+  subscribeWindowSync,
+  upsertSavedClient,
+} from './utils/persistence';
 
 export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
@@ -31,17 +41,60 @@ export default function App() {
 
   const fetchDashboard = useCallback(async () => {
     try {
+      const savedSettings = getSavedSettings();
+
       const [dashRes, setRes] = await Promise.all([
         fetch(`/api/dashboard?period=${revenuePeriod}`),
         fetch('/api/settings'),
       ]);
 
       if (!dashRes.ok) throw new Error('Failed to fetch dashboard data');
-      const dashJson = (await dashRes.json()) as DashboardResponse;
+      let dashJson = (await dashRes.json()) as DashboardResponse;
+
+      if (dashJson.deletedKeys && dashJson.deletedKeys.length > 0) {
+        pruneDeletedClients(dashJson.deletedKeys);
+      }
+      const activeSavedClients = getSavedClients();
+
+      // Restore persisted clients automatically if server restarted or cold-started (e.g., Vercel)
+      let hydrationPendingOrFailed = false;
+      if (activeSavedClients.length > 0) {
+        const presentKeys = new Set(
+          dashJson.clients.map((c) => clientKey(c.normalized_address, c.chain))
+        );
+        const missing = activeSavedClients.filter(
+          (c) => !presentKeys.has(clientKey(c.normalized_address, c.chain))
+        );
+
+        if (missing.length > 0) {
+          hydrationPendingOrFailed = true;
+          const hydrateRes = await fetch('/api/clients/hydrate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              clients: missing,
+              settings: savedSettings,
+            }),
+          });
+          if (hydrateRes.ok) {
+            const refreshed = await fetch(`/api/dashboard?period=${revenuePeriod}`);
+            if (refreshed.ok) {
+              dashJson = (await refreshed.json()) as DashboardResponse;
+              hydrationPendingOrFailed = false;
+            }
+          }
+        }
+      }
+
       setDashboard(dashJson);
+      if (!hydrationPendingOrFailed) {
+        saveClientsSnapshot(dashJson.clients);
+      }
 
       if (setRes.ok) {
-        setSettings((await setRes.json()) as SettingsConfig);
+        const setJson = (await setRes.json()) as SettingsConfig;
+        setSettings(setJson);
+        saveSettingsSnapshot(setJson);
       }
       setError(null);
     } catch (err) {
@@ -55,7 +108,7 @@ export default function App() {
     void fetchDashboard();
   }, [fetchDashboard, refreshSignal]);
 
-  // Real-time Server-Sent Events subscription + fallback 20s polling
+  // Real-time Server-Sent Events + cross-window BroadcastChannel / storage sync
   useEffect(() => {
     let es: EventSource | null = null;
     try {
@@ -83,15 +136,27 @@ export default function App() {
       setLiveConnected(false);
     }
 
-    const fallbackInterval = setInterval(() => {
-      void fetchDashboard();
-    }, 20000);
+    const unsubscribeWindowSync = subscribeWindowSync(() => {
+      setRefreshSignal((s) => s + 1);
+    });
 
     return () => {
       es?.close();
+      unsubscribeWindowSync();
+    };
+  }, []);
+
+  // Adaptive polling fallback (5s when SSE is unavailable such as serverless, 20s when SSE is live)
+  useEffect(() => {
+    const pollMs = liveConnected ? 20000 : 5000;
+    const fallbackInterval = setInterval(() => {
+      void fetchDashboard();
+    }, pollMs);
+
+    return () => {
       clearInterval(fallbackInterval);
     };
-  }, [fetchDashboard]);
+  }, [fetchDashboard, liveConnected]);
 
   const handleSyncAll = async () => {
     setSyncingAll(true);
@@ -330,6 +395,7 @@ export default function App() {
               }
               defaultFixedFeeUsd={settings?.default_fixed_fee_usd ?? 5}
               onSuccess={(client) => {
+                upsertSavedClient(client);
                 setRefreshSignal((s) => s + 1);
                 setSelectedClientId(client.id);
                 setActiveSection('clients');

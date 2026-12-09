@@ -242,6 +242,7 @@ export interface SettingsConfig {
     hasAlchemyKey: boolean;
     hasHeliusKey: boolean;
     hasCustomSolanaRpc: boolean;
+    hasCloudKvSync?: boolean;
   };
 }
 
@@ -256,6 +257,7 @@ export interface DashboardResponse {
     totalTrades: number;
   };
   clients: ClientSummary[];
+  deletedKeys?: string[];
   recentTrades: TradeRecord[];
   revenueSeries: RevenueChartPoint[];
   providers: ProviderHealthStatus[];

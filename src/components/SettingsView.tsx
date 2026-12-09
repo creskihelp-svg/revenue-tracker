@@ -5,6 +5,7 @@ import type {
   RevenueMethod,
   SettingsConfig,
 } from '../types/tracker';
+import { saveSettingsSnapshot } from '../utils/persistence';
 
 interface SettingsViewProps {
   providers: ProviderHealthStatus[];
@@ -58,6 +59,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (res.ok) {
         const json = (await res.json()) as SettingsConfig;
         setSettings(json);
+        saveSettingsSnapshot(json);
         setSavedNotice(true);
         setApplyToExisting(false);
         onSettingsSaved();
@@ -245,6 +247,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {settings?.env_status.hasCustomSolanaRpc
                 ? 'Custom RPC Set'
                 : 'Using Mainnet Public RPC'}
+            </span>
+          </div>
+          <div className="p-3 bg-[#090A0D] border border-[#1E222D] rounded-lg flex items-center justify-between sm:col-span-2">
+            <span className="font-mono text-zinc-300">KV_REST_API_URL (Cross-Device Sync)</span>
+            <span
+              className={
+                settings?.env_status.hasCloudKvSync
+                  ? 'text-emerald-400'
+                  : 'text-zinc-500'
+              }
+            >
+              {settings?.env_status.hasCloudKvSync
+                ? 'Active across all browsers & devices'
+                : 'Optional (Add Vercel KV / Upstash Redis for cross-device Vercel sync)'}
             </span>
           </div>
         </div>

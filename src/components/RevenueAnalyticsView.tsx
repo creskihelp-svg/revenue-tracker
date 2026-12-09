@@ -13,6 +13,7 @@ import {
   formatUsd,
   shortenAddress,
 } from '../utils/format';
+import { upsertSavedClient } from '../utils/persistence';
 import { RevenueChart } from './RevenueChart';
 
 interface RevenueAnalyticsViewProps {
@@ -85,6 +86,10 @@ export const RevenueAnalyticsView: React.FC<RevenueAnalyticsViewProps> = ({
         }),
       });
       if (res.ok) {
+        const patched = (await res.json()) as { client?: ClientSummary };
+        if (patched.client) {
+          upsertSavedClient(patched.client);
+        }
         setEditingClientId(null);
         await loadRevenue();
       }

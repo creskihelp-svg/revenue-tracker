@@ -90,6 +90,13 @@ db.exec(`
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS deleted_clients (
+    normalized_address TEXT NOT NULL,
+    chain TEXT NOT NULL,
+    deleted_at TEXT NOT NULL,
+    PRIMARY KEY (normalized_address, chain)
+  );
 `);
 
 const defaultSettings: Record<string, string> = {

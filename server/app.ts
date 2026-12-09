@@ -2,6 +2,11 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { db, getAppSettings, queryAll, queryOne, setSetting } from './db.js';
 import { validateWalletAddress } from './validation.js';
 import {
+  isCloudStoreConfigured,
+  pullCloudStateToDb,
+  pushDbStateToCloud,
+} from './cloudSync.js';
+import {
   buildRevenueSeries,
   getAllClientSummaries,
   getClientAnalyticsById,
@@ -133,6 +138,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
 // Dashboard overview endpoint
 app.get('/api/dashboard', async (req: Request, res: Response) => {
   try {
+    await pullCloudStateToDb();
     const periodParam = String(req.query.period || 'monthly');
     const period =
       periodParam === 'weekly' || periodParam === 'yearly'
@@ -140,6 +146,12 @@ app.get('/api/dashboard', async (req: Request, res: Response) => {
         : 'monthly';
 
     const clients = await getAllClientSummaries();
+    const deletedRows = queryAll<{ normalized_address: string; chain: string }>(
+      'SELECT normalized_address, chain FROM deleted_clients'
+    );
+    const deletedKeys = deletedRows.map(
+      (d) => `${d.normalized_address}:${d.chain}`
+    );
     const currentMonthKey = new Date().toISOString().slice(0, 7);
     const prevDate = new Date();
     prevDate.setUTCMonth(prevDate.getUTCMonth() - 1);
@@ -192,6 +204,7 @@ app.get('/api/dashboard', async (req: Request, res: Response) => {
     res.json({
       overview,
       clients,
+      deletedKeys,
       recentTrades,
       revenueSeries,
       providers: getProviderStatuses(),
@@ -207,6 +220,7 @@ app.get('/api/dashboard', async (req: Request, res: Response) => {
 // List all clients
 app.get('/api/clients', async (_req: Request, res: Response) => {
   try {
+    await pullCloudStateToDb();
     const clients = await getAllClientSummaries();
     res.json({ clients });
   } catch (err) {
@@ -290,6 +304,11 @@ app.post('/api/clients', async (req: Request, res: Response) => {
 
     const createdAt = new Date().toISOString();
 
+    // Clear any prior deletion tombstone if the user is intentionally re-adding this wallet
+    db.prepare(
+      'DELETE FROM deleted_clients WHERE normalized_address = ? AND chain = ?'
+    ).run(validation.normalized, selectedChain);
+
     const insertRes = db
       .prepare(
         `INSERT INTO clients (
@@ -314,6 +333,7 @@ app.post('/api/clients', async (req: Request, res: Response) => {
     // Immediately fetch historical on-chain activity for this wallet
     const syncResult = await syncClientById(clientId);
     const analytics = await getClientAnalyticsById(clientId);
+    await pushDbStateToCloud();
 
     broadcastEvent('client_registered', { clientId, syncResult });
 
@@ -324,6 +344,160 @@ app.post('/api/clients', async (req: Request, res: Response) => {
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to register client',
+    });
+  }
+});
+
+// Idempotently restore saved clients & settings (e.g. across sessions or serverless cold starts)
+app.post('/api/clients/hydrate', async (req: Request, res: Response) => {
+  try {
+    await pullCloudStateToDb();
+    const { clients: savedClients, settings: savedSettings } = req.body as {
+      clients?: Array<{
+        name?: string;
+        wallet_address?: string;
+        chain?: ChainId;
+        contact?: string | null;
+        commission_pct?: number;
+        revenue_method?: RevenueMethod;
+        fixed_fee_usd?: number;
+        created_at?: string;
+      }>;
+      settings?: {
+        default_revenue_method?: RevenueMethod;
+        default_commission_pct?: number;
+        default_fixed_fee_usd?: number;
+        sync_interval_seconds?: number;
+      } | null;
+    };
+
+    const existingCountRow = queryOne<{ cnt: number }>(
+      'SELECT COUNT(*) as cnt FROM clients'
+    );
+    const wasEmpty = (existingCountRow?.cnt ?? 0) === 0;
+
+    if (wasEmpty && savedSettings) {
+      if (
+        savedSettings.default_revenue_method === 'final_pnl_cut' ||
+        savedSettings.default_revenue_method === 'volume_fee' ||
+        savedSettings.default_revenue_method === 'profit_share' ||
+        savedSettings.default_revenue_method === 'fixed_per_trade'
+      ) {
+        setSetting('default_revenue_method', savedSettings.default_revenue_method);
+      }
+      if (
+        typeof savedSettings.default_commission_pct === 'number' &&
+        Number.isFinite(savedSettings.default_commission_pct) &&
+        savedSettings.default_commission_pct >= 0 &&
+        savedSettings.default_commission_pct <= 100
+      ) {
+        setSetting('default_commission_pct', String(savedSettings.default_commission_pct));
+      }
+      if (
+        typeof savedSettings.default_fixed_fee_usd === 'number' &&
+        Number.isFinite(savedSettings.default_fixed_fee_usd) &&
+        savedSettings.default_fixed_fee_usd >= 0
+      ) {
+        setSetting('default_fixed_fee_usd', String(savedSettings.default_fixed_fee_usd));
+      }
+      if (
+        typeof savedSettings.sync_interval_seconds === 'number' &&
+        Number.isFinite(savedSettings.sync_interval_seconds)
+      ) {
+        const interval = Math.max(15, Math.min(3600, savedSettings.sync_interval_seconds));
+        setSetting('sync_interval_seconds', String(interval));
+      }
+    }
+
+    const list = Array.isArray(savedClients) ? savedClients.slice(0, 50) : [];
+    const defaults = getAppSettings();
+    const insertedIds: number[] = [];
+
+    const insertStmt = db.prepare(
+      `INSERT OR IGNORE INTO clients (
+        name, wallet_address, normalized_address, chain, contact,
+        commission_pct, revenue_method, fixed_fee_usd, created_at, sync_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'syncing')`
+    );
+
+    for (const item of list) {
+      const cleanName = (item.name ?? '').trim();
+      const rawAddress = (item.wallet_address ?? '').trim();
+      const selectedChain = (item.chain ?? 'ethereum') as ChainId;
+      if (!cleanName || !rawAddress) continue;
+
+      const validation = validateWalletAddress(rawAddress, selectedChain);
+      if (!validation.valid) continue;
+
+      const existing = queryOne<{ id: number }>(
+        'SELECT id FROM clients WHERE normalized_address = ? AND chain = ?',
+        validation.normalized,
+        selectedChain
+      );
+      if (existing) continue;
+
+      const wasDeleted = queryOne<{ normalized_address: string }>(
+        'SELECT normalized_address FROM deleted_clients WHERE normalized_address = ? AND chain = ?',
+        validation.normalized,
+        selectedChain
+      );
+      if (wasDeleted) continue;
+
+      const parsedCommission =
+        typeof item.commission_pct === 'number' &&
+        Number.isFinite(item.commission_pct) &&
+        item.commission_pct >= 0 &&
+        item.commission_pct <= 100
+          ? item.commission_pct
+          : defaults.default_commission_pct;
+
+      const parsedMethod: RevenueMethod =
+        item.revenue_method === 'final_pnl_cut' ||
+        item.revenue_method === 'profit_share' ||
+        item.revenue_method === 'fixed_per_trade' ||
+        item.revenue_method === 'volume_fee'
+          ? item.revenue_method
+          : defaults.default_revenue_method;
+
+      const parsedFixed =
+        typeof item.fixed_fee_usd === 'number' &&
+        Number.isFinite(item.fixed_fee_usd) &&
+        item.fixed_fee_usd >= 0
+          ? item.fixed_fee_usd
+          : defaults.default_fixed_fee_usd;
+
+      const createdAt =
+        item.created_at && !Number.isNaN(Date.parse(item.created_at))
+          ? item.created_at
+          : new Date().toISOString();
+
+      const info = insertStmt.run(
+        cleanName,
+        rawAddress,
+        validation.normalized,
+        selectedChain,
+        item.contact?.trim() || null,
+        parsedCommission,
+        parsedMethod,
+        parsedFixed,
+        createdAt
+      );
+
+      if (Number(info.changes) > 0) {
+        insertedIds.push(Number(info.lastInsertRowid));
+      }
+    }
+
+    if (insertedIds.length > 0) {
+      await Promise.allSettled(insertedIds.map((id) => syncClientById(id)));
+      await pushDbStateToCloud();
+    }
+
+    const clients = await getAllClientSummaries();
+    res.json({ hydrated: insertedIds.length, clients });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to hydrate clients',
     });
   }
 });
@@ -414,18 +588,24 @@ app.patch('/api/clients/:id', async (req: Request, res: Response) => {
 
   recomputeClientLedger(clientId);
   const analytics = await getClientAnalyticsById(clientId);
+  await pushDbStateToCloud();
   broadcastEvent('client_updated', { clientId });
 
   res.json({ client: analytics?.client });
 });
 
 // Delete client
-app.delete('/api/clients/:id', (req: Request, res: Response) => {
+app.delete('/api/clients/:id', async (req: Request, res: Response) => {
   const clientId = Number.parseInt(String(req.params.id), 10);
   if (!Number.isFinite(clientId)) {
     res.status(400).json({ error: 'Invalid client ID' });
     return;
   }
+
+  const target = queryOne<{ normalized_address: string; chain: string }>(
+    'SELECT normalized_address, chain FROM clients WHERE id = ?',
+    clientId
+  );
 
   const info = db.prepare('DELETE FROM clients WHERE id = ?').run(clientId);
   if (Number(info.changes) === 0) {
@@ -433,6 +613,15 @@ app.delete('/api/clients/:id', (req: Request, res: Response) => {
     return;
   }
 
+  if (target) {
+    db.prepare(
+      `INSERT INTO deleted_clients (normalized_address, chain, deleted_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(normalized_address, chain) DO UPDATE SET deleted_at = excluded.deleted_at`
+    ).run(target.normalized_address, target.chain, new Date().toISOString());
+  }
+
+  await pushDbStateToCloud();
   broadcastEvent('client_deleted', { clientId });
   res.json({ ok: true });
 });
@@ -595,7 +784,8 @@ app.get('/api/revenue', async (req: Request, res: Response) => {
 });
 
 // Settings endpoints
-app.get('/api/settings', (_req: Request, res: Response) => {
+app.get('/api/settings', async (_req: Request, res: Response) => {
+  await pullCloudStateToDb();
   const appSettings = getAppSettings();
   res.json({
     ...appSettings,
@@ -604,11 +794,12 @@ app.get('/api/settings', (_req: Request, res: Response) => {
       hasAlchemyKey: Boolean(process.env.ALCHEMY_API_KEY?.trim()),
       hasHeliusKey: Boolean(process.env.HELIUS_API_KEY?.trim()),
       hasCustomSolanaRpc: Boolean(process.env.SOLANA_RPC_URL?.trim()),
+      hasCloudKvSync: isCloudStoreConfigured(),
     },
   });
 });
 
-app.put('/api/settings', (req: Request, res: Response) => {
+app.put('/api/settings', async (req: Request, res: Response) => {
   const {
     default_revenue_method,
     default_commission_pct,
@@ -667,6 +858,7 @@ app.put('/api/settings', (req: Request, res: Response) => {
     }
   }
 
+  await pushDbStateToCloud();
   broadcastEvent('settings_updated', getAppSettings());
   res.json({
     ...getAppSettings(),
@@ -675,6 +867,7 @@ app.put('/api/settings', (req: Request, res: Response) => {
       hasAlchemyKey: Boolean(process.env.ALCHEMY_API_KEY?.trim()),
       hasHeliusKey: Boolean(process.env.HELIUS_API_KEY?.trim()),
       hasCustomSolanaRpc: Boolean(process.env.SOLANA_RPC_URL?.trim()),
+      hasCloudKvSync: isCloudStoreConfigured(),
     },
   });
 });
