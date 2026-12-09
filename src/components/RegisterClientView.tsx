@@ -121,13 +121,25 @@ export const RegisterClientView: React.FC<RegisterClientViewProps> = ({
         }),
       });
 
-      const data = (await res.json()) as {
-        client?: ClientSummary;
-        error?: string;
-      };
+      const rawText = await res.text();
+      let data: { client?: ClientSummary; error?: string } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText) as {
+            client?: ClientSummary;
+            error?: string;
+          };
+        } catch {
+          setError(
+            `Server returned an unexpected response (HTTP ${res.status}). Make sure the backend server is running.`
+          );
+          setStatusMessage(null);
+          return;
+        }
+      }
 
       if (!res.ok || !data.client) {
-        setError(data.error || 'Unable to register client.');
+        setError(data.error || `Unable to register client (HTTP ${res.status}).`);
         setStatusMessage(null);
         return;
       }

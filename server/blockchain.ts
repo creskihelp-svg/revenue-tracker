@@ -857,6 +857,15 @@ async function fetchSolanaActivity(walletAddress: string): Promise<ChainFetchRes
       };
     }
 
+    if (!txRes.ok) {
+      return {
+        trades: [],
+        provider: 'Solana Public RPC',
+        status: 'degraded',
+        message: `Solana RPC batch fetch returned HTTP ${txRes.status}`,
+      };
+    }
+
     const txResults = (await txRes.json()) as Array<{
       result?: {
         blockTime?: number;
