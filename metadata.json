@@ -1,0 +1,6 @@
+{
+  "name": "VaultDesk — Client Wallet & Trade Tracker",
+  "description": "Real-time on-chain client wallet monitoring, trade tracking, PnL analytics, and configurable client revenue dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
