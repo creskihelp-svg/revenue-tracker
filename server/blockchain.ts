@@ -771,55 +771,77 @@ async function fetchSolanaActivity(walletAddress: string): Promise<ChainFetchRes
     }
   }
 
-  // Public Solana JSON-RPC fallback
-  const rpcUrl = process.env.SOLANA_RPC_URL?.trim() || 'https://api.mainnet-beta.solana.com';
+  // Public / Custom Solana JSON-RPC fallback (supports failover & avoids multi-call batch rejections on public RPCs)
+  const customRpc = process.env.SOLANA_RPC_URL?.trim();
+  const rpcCandidates = customRpc
+    ? [
+        customRpc,
+        'https://solana-rpc.publicnode.com',
+        'https://api.mainnet-beta.solana.com',
+      ]
+    : ['https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'];
+
   try {
-    const sigRes = await fetch(rpcUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'getSignaturesForAddress',
-        params: [walletAddress, { limit: 15 }],
-      }),
-      signal: AbortSignal.timeout(10000),
-    });
+    let activeRpcUrl = rpcCandidates[0];
+    let validSigs: Array<{ signature: string; blockTime?: number; err?: unknown }> = [];
+    let sigFetched = false;
+    let sawRateLimit = false;
+    let lastErrorMsg = 'Solana RPC request failed';
 
-    if (sigRes.status === 429) {
+    for (const candidateUrl of rpcCandidates) {
+      try {
+        const sigRes = await fetch(candidateUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getSignaturesForAddress',
+            params: [walletAddress, { limit: 15 }],
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+
+        if (sigRes.status === 429) {
+          sawRateLimit = true;
+          lastErrorMsg =
+            'Public Solana RPC rate-limited this request. Add HELIUS_API_KEY in Vercel Environment Variables for dedicated Solana indexing.';
+          continue;
+        }
+
+        if (!sigRes.ok) {
+          lastErrorMsg = `Solana RPC returned HTTP ${sigRes.status}`;
+          continue;
+        }
+
+        const sigJson = (await sigRes.json()) as {
+          result?: Array<{ signature: string; blockTime?: number; err?: unknown }>;
+          error?: { message?: string };
+        };
+
+        if (sigJson.error) {
+          lastErrorMsg = sigJson.error.message || 'Solana RPC error';
+          continue;
+        }
+
+        activeRpcUrl = candidateUrl;
+        validSigs = (sigJson.result ?? []).filter((s) => !s.err).slice(0, 8);
+        sigFetched = true;
+        break;
+      } catch (err) {
+        lastErrorMsg = err instanceof Error ? err.message : 'Solana RPC request failed';
+      }
+    }
+
+    if (!sigFetched) {
       return {
         trades: [],
         provider: 'Solana Public RPC',
-        status: 'rate_limited',
-        message:
-          'Public Solana RPC rate-limited this request. Add HELIUS_API_KEY or SOLANA_RPC_URL in environment secrets for reliable indexing.',
+        status: sawRateLimit ? 'rate_limited' : 'degraded',
+        message: lastErrorMsg,
       };
     }
 
-    if (!sigRes.ok) {
-      return {
-        trades: [],
-        provider: 'Solana Public RPC',
-        status: 'degraded',
-        message: `Solana RPC returned HTTP ${sigRes.status}`,
-      };
-    }
-
-    const sigJson = (await sigRes.json()) as {
-      result?: Array<{ signature: string; blockTime?: number; err?: unknown }>;
-      error?: { message?: string };
-    };
-
-    if (sigJson.error) {
-      return {
-        trades: [],
-        provider: 'Solana Public RPC',
-        status: 'degraded',
-        message: sigJson.error.message || 'Solana RPC error',
-      };
-    }
-
-    const validSigs = (sigJson.result ?? []).filter((s) => !s.err).slice(0, 12);
     if (validSigs.length === 0) {
       return {
         trades: [],
@@ -829,44 +851,7 @@ async function fetchSolanaActivity(walletAddress: string): Promise<ChainFetchRes
       };
     }
 
-    // Batch JSON-RPC request for parsed transactions
-    const batchBody = validSigs.map((s, idx) => ({
-      jsonrpc: '2.0',
-      id: idx + 1,
-      method: 'getTransaction',
-      params: [
-        s.signature,
-        { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 },
-      ],
-    }));
-
-    const txRes = await fetch(rpcUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(batchBody),
-      signal: AbortSignal.timeout(12000),
-    });
-
-    if (txRes.status === 429) {
-      return {
-        trades: [],
-        provider: 'Solana Public RPC',
-        status: 'rate_limited',
-        message:
-          'Public Solana RPC rate-limited batch fetch. Add HELIUS_API_KEY for dedicated Solana indexing.',
-      };
-    }
-
-    if (!txRes.ok) {
-      return {
-        trades: [],
-        provider: 'Solana Public RPC',
-        status: 'degraded',
-        message: `Solana RPC batch fetch returned HTTP ${txRes.status}`,
-      };
-    }
-
-    const txResults = (await txRes.json()) as Array<{
+    type SolanaTxItem = {
       result?: {
         blockTime?: number;
         transaction?: {
@@ -889,10 +874,70 @@ async function fetchSolanaActivity(walletAddress: string): Promise<ChainFetchRes
           }>;
         };
       };
-    }>;
+    };
+
+    const fetchSingleTx = async (signature: string): Promise<SolanaTxItem | null> => {
+      const orderedUrls = [
+        activeRpcUrl,
+        ...rpcCandidates.filter((u) => u !== activeRpcUrl),
+      ];
+      for (const candidateUrl of orderedUrls) {
+        try {
+          const txRes = await fetch(candidateUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'getTransaction',
+              params: [
+                signature,
+                { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 },
+              ],
+            }),
+            signal: AbortSignal.timeout(10000),
+          });
+          if (txRes.status === 429) {
+            sawRateLimit = true;
+            continue;
+          }
+          if (!txRes.ok) continue;
+          const parsed = (await txRes.json()) as SolanaTxItem & { error?: unknown };
+          if (parsed && parsed.result) {
+            return parsed;
+          }
+        } catch {
+          // try next RPC candidate
+        }
+      }
+      return null;
+    };
+
+    // Fetch individual transactions in small pairs to avoid public RPC batch restrictions
+    const parsedList: SolanaTxItem[] = [];
+    for (let i = 0; i < validSigs.length; i += 2) {
+      const pair = validSigs.slice(i, i + 2);
+      const settled = await Promise.all(pair.map((s) => fetchSingleTx(s.signature)));
+      for (const item of settled) {
+        if (item) parsedList.push(item);
+      }
+      if (i + 2 < validSigs.length) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    }
+
+    if (parsedList.length === 0 && validSigs.length > 0) {
+      return {
+        trades: [],
+        provider: 'Solana Public RPC',
+        status: sawRateLimit ? 'rate_limited' : 'degraded',
+        message: sawRateLimit
+          ? 'Public Solana RPC rate-limited transaction lookups. Add HELIUS_API_KEY in Vercel Environment Variables for dedicated Solana indexing.'
+          : 'Unable to retrieve Solana transaction details from public RPC.',
+      };
+    }
 
     const allMints: string[] = [];
-    const parsedList = Array.isArray(txResults) ? txResults : [];
     for (const item of parsedList) {
       for (const tb of item.result?.meta?.postTokenBalances ?? []) {
         if (tb.mint) allMints.push(tb.mint);
