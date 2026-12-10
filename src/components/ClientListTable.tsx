@@ -1,5 +1,16 @@
-import React, { useState } from 'react';
-import { Check, Copy, RefreshCw, AlertCircle, ChevronRight } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  Copy,
+  Download,
+  FileSpreadsheet,
+  RefreshCw,
+  Upload,
+  X,
+} from 'lucide-react';
 import { SUPPORTED_CHAINS, type ClientSummary } from '../types/tracker';
 import {
   formatRelativeTime,
@@ -7,12 +18,18 @@ import {
   formatUsd,
   shortenAddress,
 } from '../utils/format';
+import {
+  downloadClientsCsv,
+  downloadFullBackupJson,
+  importBackupFile,
+} from '../utils/portability';
 
 interface ClientListTableProps {
   clients: ClientSummary[];
   onSelectClient: (clientId: number) => void;
   onRegisterClick: () => void;
   onSyncClient?: (clientId: number) => Promise<void>;
+  onDataImported?: () => void;
   loading?: boolean;
   title?: string;
 }
@@ -22,11 +39,19 @@ export const ClientListTable: React.FC<ClientListTableProps> = ({
   onSelectClient,
   onRegisterClick,
   onSyncClient,
+  onDataImported,
   loading = false,
   title = 'Client List & PnL',
 }) => {
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [syncingId, setSyncingId] = useState<number | null>(null);
+  const [exportingJson, setExportingJson] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [notice, setNotice] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleCopy = (e: React.MouseEvent, id: number, address: string) => {
     e.stopPropagation();
@@ -46,6 +71,45 @@ export const ClientListTable: React.FC<ClientListTableProps> = ({
     }
   };
 
+  const handleExportJson = async () => {
+    setExportingJson(true);
+    setNotice(null);
+    try {
+      await downloadFullBackupJson();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Export failed',
+      });
+    } finally {
+      setExportingJson(false);
+    }
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setImporting(true);
+    setNotice(null);
+    try {
+      const result = await importBackupFile(file, 'merge');
+      setNotice({
+        type: 'success',
+        message: `Imported ${result.importedClients} new client(s), updated ${result.updatedClients}, restored ${result.importedTrades} trade(s).`,
+      });
+      onDataImported?.();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Import failed',
+      });
+    } finally {
+      setImporting(false);
+    }
+  };
+
   return (
     <section className="bg-[#101217] border border-[#1E222D] rounded-xl overflow-hidden">
       <div className="p-5 border-b border-[#1E222D] flex flex-wrap items-center justify-between gap-3">
@@ -58,14 +122,84 @@ export const ClientListTable: React.FC<ClientListTableProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onRegisterClick}
-          className="px-3.5 py-1.5 text-xs font-medium bg-zinc-100 text-[#090A0D] rounded-lg hover:bg-white transition-colors whitespace-nowrap shrink-0"
-        >
-          Add Client
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,.csv,application/json,text/csv"
+            onChange={(e) => void handleImportFile(e)}
+            className="hidden"
+          />
+
+          <button
+            type="button"
+            onClick={() => void handleExportJson()}
+            disabled={exportingJson}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#12151C] hover:bg-[#191D27] border border-[#232836] text-zinc-200 rounded-lg transition-colors disabled:opacity-40 whitespace-nowrap"
+            title="Export full workspace backup (.json)"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {exportingJson ? 'Exporting…' : 'Export Backup'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => downloadClientsCsv(clients)}
+            disabled={clients.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#12151C] hover:bg-[#191D27] border border-[#232836] text-zinc-200 rounded-lg transition-colors disabled:opacity-40 whitespace-nowrap"
+            title="Export client list & PnL summary (.csv)"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            CSV
+          </button>
+
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={importing}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#12151C] hover:bg-[#191D27] border border-[#232836] text-zinc-200 rounded-lg transition-colors disabled:opacity-40 whitespace-nowrap"
+            title="Import JSON backup or CSV client list (merges with existing clients)"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            {importing ? 'Importing…' : 'Import'}
+          </button>
+
+          <button
+            type="button"
+            onClick={onRegisterClick}
+            className="px-3.5 py-1.5 text-xs font-medium bg-zinc-100 text-[#090A0D] rounded-lg hover:bg-white transition-colors whitespace-nowrap shrink-0"
+          >
+            Add Client
+          </button>
+        </div>
       </div>
+
+      {notice && (
+        <div
+          className={`px-5 py-2.5 border-b border-[#1E222D] flex items-center justify-between gap-3 text-xs ${
+            notice.type === 'success'
+              ? 'bg-emerald-500/10 text-emerald-300'
+              : 'bg-rose-500/10 text-rose-300'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {notice.type === 'success' ? (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{notice.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="p-0.5 opacity-75 hover:opacity-100"
+            aria-label="Dismiss notification"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {loading && clients.length === 0 ? (
         <div className="p-5 space-y-2.5">

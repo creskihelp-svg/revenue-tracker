@@ -783,6 +783,409 @@ app.get('/api/revenue', async (req: Request, res: Response) => {
   }
 });
 
+// Full data backup export (clients, trades, revenue records, and settings)
+app.get('/api/export', async (_req: Request, res: Response) => {
+  try {
+    await pullCloudStateToDb();
+    const clients = queryAll<ClientRow>('SELECT * FROM clients ORDER BY created_at DESC');
+    const summaries = await getAllClientSummaries();
+    const summaryById = new Map(summaries.map((s) => [s.id, s]));
+
+    const exportedClients = clients.map((c) => {
+      const trades = queryAll<TradeRecord>(
+        `SELECT tx_hash, log_index, chain, side, token_address, token_symbol, token_name,
+                amount, price_usd, value_usd, realized_pnl_usd, timestamp, timestamp_ms,
+                explorer_url, counterparty, method
+         FROM trades
+         WHERE client_id = ?
+         ORDER BY timestamp_ms ASC, id ASC`,
+        c.id
+      );
+
+      const summary = summaryById.get(c.id);
+      return {
+        name: c.name,
+        wallet_address: c.wallet_address,
+        normalized_address: c.normalized_address,
+        chain: c.chain,
+        contact: c.contact ?? null,
+        commission_pct: c.commission_pct,
+        revenue_method: c.revenue_method,
+        fixed_fee_usd: c.fixed_fee_usd,
+        created_at: c.created_at,
+        last_synced_at: c.last_synced_at,
+        sync_status: c.sync_status,
+        sync_error: c.sync_error,
+        summary: summary
+          ? {
+              total_trades: summary.total_trades,
+              buy_volume_usd: summary.buy_volume_usd,
+              sell_volume_usd: summary.sell_volume_usd,
+              trading_volume_usd: summary.trading_volume_usd,
+              realized_pnl_usd: summary.realized_pnl_usd,
+              unrealized_pnl_usd: summary.unrealized_pnl_usd,
+              total_pnl_usd: summary.total_pnl_usd,
+              revenue_generated_usd: summary.revenue_generated_usd,
+              monthly_revenue_usd: summary.monthly_revenue_usd,
+            }
+          : undefined,
+        trades,
+      };
+    });
+
+    const payload = {
+      format: 'vaultdesk-backup',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      settings: getAppSettings(),
+      clients: exportedClients,
+    };
+
+    const dateTag = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="vaultdesk-backup-${dateTag}.json"`
+    );
+    res.send(JSON.stringify(payload, null, 2));
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to export backup data',
+    });
+  }
+});
+
+// Import full backup or client list JSON (supports merge or replace mode)
+app.post('/api/import', async (req: Request, res: Response) => {
+  try {
+    const body = req.body as {
+      mode?: 'merge' | 'replace';
+      syncOnChain?: boolean;
+      data?: unknown;
+    };
+
+    const mode = body.mode === 'replace' ? 'replace' : 'merge';
+    const rawData = body.data !== undefined ? body.data : body;
+
+    let incomingClients: Array<Record<string, unknown>> = [];
+    let incomingSettings: Record<string, unknown> | null = null;
+
+    if (Array.isArray(rawData)) {
+      incomingClients = rawData.filter(
+        (item): item is Record<string, unknown> =>
+          Boolean(item) && typeof item === 'object'
+      );
+    } else if (rawData && typeof rawData === 'object') {
+      const obj = rawData as Record<string, unknown>;
+      if (Array.isArray(obj.clients)) {
+        incomingClients = obj.clients.filter(
+          (item): item is Record<string, unknown> =>
+            Boolean(item) && typeof item === 'object'
+        );
+      }
+      if (obj.settings && typeof obj.settings === 'object') {
+        incomingSettings = obj.settings as Record<string, unknown>;
+      }
+    }
+
+    if (incomingClients.length === 0 && !incomingSettings) {
+      res.status(400).json({
+        error:
+          'No valid clients or settings found in the imported file. Expected a VaultDesk backup JSON or client list.',
+      });
+      return;
+    }
+
+    if (mode === 'replace') {
+      db.exec('BEGIN');
+      try {
+        db.exec('DELETE FROM revenue_records');
+        db.exec('DELETE FROM trades');
+        db.exec('DELETE FROM clients');
+        db.exec('DELETE FROM deleted_clients');
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    if (incomingSettings) {
+      const m = incomingSettings.default_revenue_method;
+      if (
+        m === 'final_pnl_cut' ||
+        m === 'volume_fee' ||
+        m === 'profit_share' ||
+        m === 'fixed_per_trade'
+      ) {
+        setSetting('default_revenue_method', m);
+      }
+      const pct = Number(incomingSettings.default_commission_pct);
+      if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+        setSetting('default_commission_pct', String(pct));
+      }
+      const fee = Number(incomingSettings.default_fixed_fee_usd);
+      if (Number.isFinite(fee) && fee >= 0) {
+        setSetting('default_fixed_fee_usd', String(fee));
+      }
+      const interval = Number(incomingSettings.sync_interval_seconds);
+      if (Number.isFinite(interval) && interval >= 15) {
+        setSetting(
+          'sync_interval_seconds',
+          String(Math.max(15, Math.min(3600, interval)))
+        );
+        restartSyncScheduler();
+      }
+    }
+
+    const defaults = getAppSettings();
+    let importedClients = 0;
+    let updatedClients = 0;
+    let importedTrades = 0;
+    let skipped = 0;
+    const errors: string[] = [];
+    const clientIdsNeedingSync: number[] = [];
+
+    const insertClientStmt = db.prepare(
+      `INSERT INTO clients (
+        name, wallet_address, normalized_address, chain, contact,
+        commission_pct, revenue_method, fixed_fee_usd, created_at,
+        last_synced_at, sync_status, sync_error
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    const updateClientStmt = db.prepare(
+      `UPDATE clients
+       SET name = ?, contact = ?, commission_pct = ?, revenue_method = ?, fixed_fee_usd = ?
+       WHERE id = ?`
+    );
+
+    const insertTradeStmt = db.prepare(
+      `INSERT OR IGNORE INTO trades (
+        client_id, tx_hash, log_index, chain, side, token_address, token_symbol, token_name,
+        amount, price_usd, value_usd, realized_pnl_usd, timestamp, timestamp_ms,
+        explorer_url, counterparty, method
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const item of incomingClients.slice(0, 200)) {
+      const cleanName = String(item.name ?? '').trim();
+      const rawAddress = String(item.wallet_address ?? '').trim();
+      const selectedChain = String(item.chain ?? 'ethereum').toLowerCase() as ChainId;
+
+      if (!cleanName || !rawAddress) {
+        skipped++;
+        errors.push('Skipped row missing client name or wallet address.');
+        continue;
+      }
+
+      const validation = validateWalletAddress(rawAddress, selectedChain);
+      if (!validation.valid) {
+        skipped++;
+        errors.push(`Skipped "${cleanName}": ${validation.error}`);
+        continue;
+      }
+
+      db.prepare(
+        'DELETE FROM deleted_clients WHERE normalized_address = ? AND chain = ?'
+      ).run(validation.normalized, selectedChain);
+
+      const rawPct = Number(item.commission_pct);
+      const parsedCommission =
+        Number.isFinite(rawPct) && rawPct >= 0 && rawPct <= 100
+          ? rawPct
+          : defaults.default_commission_pct;
+
+      const rawMethod = item.revenue_method;
+      const parsedMethod: RevenueMethod =
+        rawMethod === 'final_pnl_cut' ||
+        rawMethod === 'profit_share' ||
+        rawMethod === 'fixed_per_trade' ||
+        rawMethod === 'volume_fee'
+          ? rawMethod
+          : defaults.default_revenue_method;
+
+      const rawFixed = Number(item.fixed_fee_usd);
+      const parsedFixed =
+        Number.isFinite(rawFixed) && rawFixed >= 0
+          ? rawFixed
+          : defaults.default_fixed_fee_usd;
+
+      const contact =
+        typeof item.contact === 'string' && item.contact.trim()
+          ? item.contact.trim()
+          : null;
+
+      const createdAt =
+        typeof item.created_at === 'string' && !Number.isNaN(Date.parse(item.created_at))
+          ? item.created_at
+          : new Date().toISOString();
+
+      const existing = queryOne<{ id: number }>(
+        'SELECT id FROM clients WHERE normalized_address = ? AND chain = ?',
+        validation.normalized,
+        selectedChain
+      );
+
+      let clientId: number;
+      if (existing) {
+        clientId = existing.id;
+        updateClientStmt.run(
+          cleanName,
+          contact,
+          parsedCommission,
+          parsedMethod,
+          parsedFixed,
+          clientId
+        );
+        updatedClients++;
+      } else {
+        const lastSyncedAt =
+          typeof item.last_synced_at === 'string' &&
+          !Number.isNaN(Date.parse(item.last_synced_at))
+            ? item.last_synced_at
+            : null;
+        const syncStatus =
+          item.sync_status === 'synced' ||
+          item.sync_status === 'error' ||
+          item.sync_status === 'pending'
+            ? item.sync_status
+            : 'pending';
+        const syncError =
+          typeof item.sync_error === 'string' ? item.sync_error : null;
+
+        const info = insertClientStmt.run(
+          cleanName,
+          rawAddress,
+          validation.normalized,
+          selectedChain,
+          contact,
+          parsedCommission,
+          parsedMethod,
+          parsedFixed,
+          createdAt,
+          lastSyncedAt,
+          syncStatus,
+          syncError
+        );
+        clientId = Number(info.lastInsertRowid);
+        importedClients++;
+      }
+
+      const rawTrades = Array.isArray(item.trades) ? item.trades : [];
+      if (rawTrades.length > 0) {
+        let addedForClient = 0;
+        db.exec('BEGIN');
+        try {
+          for (const t of rawTrades) {
+            if (!t || typeof t !== 'object') continue;
+            const tr = t as Record<string, unknown>;
+            const txHash = String(tr.tx_hash ?? '').trim();
+            if (!txHash) continue;
+
+            const side = String(tr.side ?? '').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+            const amount = Number(tr.amount);
+            if (!Number.isFinite(amount) || amount <= 0) continue;
+
+            const priceUsd =
+              tr.price_usd === null || tr.price_usd === undefined
+                ? null
+                : Number.isFinite(Number(tr.price_usd))
+                  ? Number(tr.price_usd)
+                  : null;
+            const valueUsd =
+              tr.value_usd === null || tr.value_usd === undefined
+                ? null
+                : Number.isFinite(Number(tr.value_usd))
+                  ? Number(tr.value_usd)
+                  : null;
+            const realizedPnl = Number.isFinite(Number(tr.realized_pnl_usd))
+              ? Number(tr.realized_pnl_usd)
+              : 0;
+
+            const tsIso =
+              typeof tr.timestamp === 'string' && !Number.isNaN(Date.parse(tr.timestamp))
+                ? tr.timestamp
+                : new Date().toISOString();
+            const tsMs = Number.isFinite(Number(tr.timestamp_ms))
+              ? Number(tr.timestamp_ms)
+              : Date.parse(tsIso);
+
+            const tInfo = insertTradeStmt.run(
+              clientId,
+              txHash,
+              String(tr.log_index ?? '0'),
+              (tr.chain as ChainId) || selectedChain,
+              side,
+              String(tr.token_address ?? 'native'),
+              String(tr.token_symbol ?? 'TOKEN'),
+              String(tr.token_name ?? tr.token_symbol ?? 'Token'),
+              amount,
+              priceUsd,
+              valueUsd,
+              realizedPnl,
+              tsIso,
+              tsMs,
+              String(tr.explorer_url ?? ''),
+              typeof tr.counterparty === 'string' ? tr.counterparty : null,
+              typeof tr.method === 'string' ? tr.method : null
+            );
+            if (Number(tInfo.changes) > 0) {
+              importedTrades++;
+              addedForClient++;
+            }
+          }
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+
+        if (addedForClient > 0 || existing) {
+          recomputeClientLedger(clientId);
+        }
+      } else {
+        if (existing) {
+          recomputeClientLedger(clientId);
+        } else if (body.syncOnChain !== false) {
+          clientIdsNeedingSync.push(clientId);
+        }
+      }
+    }
+
+    if (clientIdsNeedingSync.length > 0) {
+      await Promise.allSettled(
+        clientIdsNeedingSync.map((id) => syncClientById(id))
+      );
+    }
+
+    await pushDbStateToCloud();
+    const summaries = await getAllClientSummaries();
+    const updatedSettings = getAppSettings();
+
+    broadcastEvent('client_registered', {
+      importedClients,
+      updatedClients,
+      importedTrades,
+    });
+
+    res.json({
+      ok: true,
+      importedClients,
+      updatedClients,
+      importedTrades,
+      skipped,
+      errors: errors.slice(0, 10),
+      clients: summaries,
+      settings: updatedSettings,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to import backup data',
+    });
+  }
+});
+
 // Settings endpoints
 app.get('/api/settings', async (_req: Request, res: Response) => {
   await pullCloudStateToDb();

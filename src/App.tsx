@@ -331,6 +331,7 @@ export default function App() {
                 onSelectClient={openClientAnalytics}
                 onRegisterClick={() => navigateSection('register')}
                 onSyncClient={handleSyncSingleClient}
+                onDataImported={() => setRefreshSignal((s) => s + 1)}
                 loading={loading && !dashboard}
               />
 
@@ -360,6 +361,7 @@ export default function App() {
                 onSelectClient={openClientAnalytics}
                 onRegisterClick={() => navigateSection('register')}
                 onSyncClient={handleSyncSingleClient}
+                onDataImported={() => setRefreshSignal((s) => s + 1)}
                 loading={loading && !dashboard}
                 title="All Tracked Wallets"
               />
@@ -404,8 +406,10 @@ export default function App() {
             />
           ) : (
             <SettingsView
+              clients={clients}
               providers={dashboard?.providers ?? []}
               onSettingsSaved={() => setRefreshSignal((s) => s + 1)}
+              onDataImported={() => setRefreshSignal((s) => s + 1)}
             />
           )}
         </main>

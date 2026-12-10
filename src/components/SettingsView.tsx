@@ -1,20 +1,38 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Save } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  Save,
+  Upload,
+} from 'lucide-react';
 import type {
+  ClientSummary,
   ProviderHealthStatus,
   RevenueMethod,
   SettingsConfig,
 } from '../types/tracker';
 import { saveSettingsSnapshot } from '../utils/persistence';
+import {
+  downloadClientsCsv,
+  downloadFullBackupJson,
+  importBackupFile,
+  type ImportSummaryResult,
+} from '../utils/portability';
 
 interface SettingsViewProps {
+  clients: ClientSummary[];
   providers: ProviderHealthStatus[];
   onSettingsSaved: () => void;
+  onDataImported: () => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  clients,
   providers,
   onSettingsSaved,
+  onDataImported,
 }) => {
   const [settings, setSettings] = useState<SettingsConfig | null>(null);
   const [method, setMethod] = useState<RevenueMethod>('volume_fee');
@@ -25,6 +43,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  const [exportingJson, setExportingJson] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
+  const [portabilityError, setPortabilityError] = useState<string | null>(null);
+  const [importResult, setImportResult] = useState<ImportSummaryResult | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     void (async () => {
@@ -66,6 +91,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleExportJson = async () => {
+    setExportingJson(true);
+    setPortabilityError(null);
+    try {
+      await downloadFullBackupJson();
+    } catch (err) {
+      setPortabilityError(
+        err instanceof Error ? err.message : 'Failed to export backup file'
+      );
+    } finally {
+      setExportingJson(false);
+    }
+  };
+
+  const handleImportFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setImporting(true);
+    setPortabilityError(null);
+    setImportResult(null);
+    try {
+      const result = await importBackupFile(file, importMode);
+      setImportResult(result);
+      if (result.settings) {
+        setMethod(result.settings.default_revenue_method);
+        setCommissionPct(String(result.settings.default_commission_pct));
+        setFixedFeeUsd(String(result.settings.default_fixed_fee_usd));
+        setIntervalSec(String(result.settings.sync_interval_seconds));
+      }
+      onDataImported();
+    } catch (err) {
+      setPortabilityError(
+        err instanceof Error ? err.message : 'Failed to import file'
+      );
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -186,6 +254,156 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
       </form>
+
+      {/* Data Backup, Export & Import */}
+      <section className="bg-[#101217] border border-[#1E222D] rounded-xl overflow-hidden">
+        <div className="p-5 border-b border-[#1E222D]">
+          <h2 className="font-display text-base font-semibold text-zinc-100">
+            Data Backup, Export &amp; Import
+          </h2>
+          <p className="text-xs text-zinc-400 mt-1">
+            Download all registered clients, historical trades, PnL &amp; revenue calculations, and settings as a portable backup file, or import a backup or CSV client list.
+          </p>
+        </div>
+
+        <div className="p-5 space-y-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="p-4 bg-[#090A0D] border border-[#1E222D] rounded-lg flex flex-col justify-between gap-4">
+              <div>
+                <h3 className="text-xs font-semibold text-zinc-100">
+                  Full Workspace Backup (.json)
+                </h3>
+                <p className="mt-1 text-xs text-zinc-400">
+                  Includes every client wallet, commission config, complete trade history, revenue ledgers, and app settings.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleExportJson()}
+                disabled={exportingJson}
+                className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-semibold bg-zinc-100 text-[#090A0D] rounded-lg hover:bg-white transition-colors disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {exportingJson ? 'Preparing Backup…' : 'Export Full Backup (.json)'}
+              </button>
+            </div>
+
+            <div className="p-4 bg-[#090A0D] border border-[#1E222D] rounded-lg flex flex-col justify-between gap-4">
+              <div>
+                <h3 className="text-xs font-semibold text-zinc-100">
+                  Client Summary Sheet (.csv)
+                </h3>
+                <p className="mt-1 text-xs text-zinc-400">
+                  Spreadsheet-ready export of client names, networks, wallet addresses, volume, PnL, and generated revenue.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => downloadClientsCsv(clients)}
+                disabled={clients.length === 0}
+                className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium bg-[#12151C] hover:bg-[#191D27] border border-[#232836] text-zinc-200 rounded-lg transition-colors disabled:opacity-40"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                Export Clients CSV ({clients.length})
+              </button>
+            </div>
+          </div>
+
+          <div className="p-4 bg-[#090A0D] border border-[#1E222D] rounded-lg space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-xs font-semibold text-zinc-100">
+                  Import Backup or Client List (.json / .csv)
+                </h3>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  Restore a VaultDesk JSON backup with full trade history or bulk-import client wallets from JSON or CSV.
+                </p>
+              </div>
+
+              <div className="inline-flex rounded-lg border border-[#232836] bg-[#101217] p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setImportMode('merge')}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                    importMode === 'merge'
+                      ? 'bg-[#1D2230] text-zinc-100'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Merge with Existing
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setImportMode('replace')}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                    importMode === 'replace'
+                      ? 'bg-rose-500/20 text-rose-300'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Replace All
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <span className="text-[11px] text-zinc-500">
+                {importMode === 'merge'
+                  ? 'Merge adds new clients & trades and updates matching wallets without removing other existing clients.'
+                  : 'Replace clears current workspace clients, trades, and ledgers before restoring the selected file.'}
+              </span>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,.csv,application/json,text/csv"
+                onChange={(e) => void handleImportFileChange(e)}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={importing}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-[#12151C] hover:bg-[#191D27] border border-[#232836] text-zinc-100 rounded-lg transition-colors disabled:opacity-50"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {importing ? 'Importing…' : 'Choose File & Import'}
+              </button>
+            </div>
+
+            {portabilityError && (
+              <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-lg flex items-start gap-2 text-xs text-rose-300">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{portabilityError}</span>
+              </div>
+            )}
+
+            {importResult && (
+              <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-lg space-y-1 text-xs text-emerald-300">
+                <div className="flex items-center gap-2 font-medium">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    Import complete: {importResult.importedClients} added,{' '}
+                    {importResult.updatedClients} updated,{' '}
+                    {importResult.importedTrades} trade(s) restored
+                    {importResult.skipped > 0
+                      ? `, ${importResult.skipped} skipped`
+                      : ''}
+                    .
+                  </span>
+                </div>
+                {importResult.errors.length > 0 && (
+                  <ul className="pl-6 list-disc text-[11px] text-amber-300 space-y-0.5">
+                    {importResult.errors.map((errMsg, idx) => (
+                      <li key={idx}>{errMsg}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
 
       {/* Blockchain Provider & Environment Key Status */}
       <section className="bg-[#101217] border border-[#1E222D] rounded-xl overflow-hidden">
